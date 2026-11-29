@@ -115,6 +115,43 @@ A single-page frontend is served at `/`, with no build step and no external requ
 
 **Deployment.** The query path runs on Google Cloud Run as a container: CPU-only PyTorch, the embedding model baked in, and `HF_HUB_OFFLINE` set so nothing is fetched at runtime. The image carries `data/enriched/query_corpus.parquet` (titles, venues, years, DOIs and embeddings) built by `scripts/build_query_corpus.py` and the CFP snapshot. The search index is not included, so corpus Q&A is local-only. The Groq key comes from Secret Manager via a service account whose only permission is reading it. The container runs as a non-root user. Scale-to-zero, so a cold start pays the model load (~30s) against ~150ms warm.
 
+**Kubernetes.** `deploy/helm/conf-intel-api/` packages the same container as a Helm chart, developed on a local kind cluster with a local registry and deployed with Argo CD. The chart expects the image at `image.repository:image.tag` and an existing Secret, named by `existingSecret`, that holds `GROQ_API_KEY`. The key itself is never part of the chart.
+
+```
+kubectl create namespace conf-intel
+kubectl create secret generic groq-api -n conf-intel --from-literal=GROQ_API_KEY=<key>
+helm install conf-intel-api deploy/helm/conf-intel-api -n conf-intel
+```
+
+- **Probes.** Without them the pod was marked Ready about 3.6 s before Uvicorn accepted connections, so a rollout would drop requests in that window. A startup probe on `/api/health` now holds readiness back until the app answers. Its 60 s budget (5 s × 12) is sized to the ~30 s Cloud Run cold start rather than the faster local one. Readiness and liveness probes take over once it passes.
+- **Resources.** Limits match Cloud Run, 2 CPU and 2 GiB. The memory request equals the limit and the CPU request is 500m.
+- **Security.** Runs as UID 1000 with privilege escalation disabled, all capabilities dropped, the RuntimeDefault seccomp profile and a read-only root filesystem. Writable paths are emptyDir mounts listed under `writableDirs`. `raw` and `chunks` are there only because `pipeline/paper_pipeline.py` creates those directories at import time.
+
+**GitOps.** An Argo CD Application tracks the chart path on `main` with automated sync, pruning and self-heal. Changing `image.tag` in Git rolls the Deployment, and reverting that commit rolls it back.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: conf-intel-api
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/ljpajevic/conference-intelligence.git
+    targetRevision: main
+    path: deploy/helm/conf-intel-api
+    helm:
+      releaseName: conf-intel-api
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: conf-intel
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+```
+
 #### Known Limitations
 
 - USENIX-published venues (NSDI, OSDI, USENIX Security) not supported due to insufficient abstract coverage across enrichment sources.
